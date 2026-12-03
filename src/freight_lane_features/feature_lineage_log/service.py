@@ -84,10 +84,38 @@ class FeatureLineageLedger:
                     ood_rejected_count INTEGER NOT NULL,
                     feature_cache_keys_json TEXT NOT NULL,
                     lineage_hash TEXT NOT NULL,
-                    recorded_utc TEXT NOT NULL
+                    recorded_utc TEXT NOT NULL,
+                    dispatch_decision TEXT NOT NULL DEFAULT '',
+                    dispatch_reason_code TEXT NOT NULL DEFAULT '',
+                    dispatch_reason_detail TEXT NOT NULL DEFAULT '',
+                    batch_id TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            # 对换版裁定列做幂等迁移，兼容换版功能上线前已存在的血缘台账
+            existing_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(feature_lineage_entries)").fetchall()
+            }
+            if "dispatch_decision" not in existing_columns:
+                conn.execute(
+                    "ALTER TABLE feature_lineage_entries "
+                    "ADD COLUMN dispatch_decision TEXT NOT NULL DEFAULT ''"
+                )
+            if "dispatch_reason_code" not in existing_columns:
+                conn.execute(
+                    "ALTER TABLE feature_lineage_entries "
+                    "ADD COLUMN dispatch_reason_code TEXT NOT NULL DEFAULT ''"
+                )
+            if "dispatch_reason_detail" not in existing_columns:
+                conn.execute(
+                    "ALTER TABLE feature_lineage_entries "
+                    "ADD COLUMN dispatch_reason_detail TEXT NOT NULL DEFAULT ''"
+                )
+            if "batch_id" not in existing_columns:
+                conn.execute(
+                    "ALTER TABLE feature_lineage_entries ADD COLUMN batch_id TEXT NOT NULL DEFAULT ''"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_lineage_lane_bucket
@@ -98,6 +126,12 @@ class FeatureLineageLedger:
                 """
                 CREATE INDEX IF NOT EXISTS idx_lineage_contract
                 ON feature_lineage_entries (contract_version, status_code)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_lineage_batch
+                ON feature_lineage_entries (batch_id)
                 """
             )
             conn.commit()
@@ -113,6 +147,10 @@ class FeatureLineageLedger:
         contract_schema: ContractSchema,
         config_hash: str,
         ranking_result: RankingResult,
+        dispatch_decision: str = "",
+        dispatch_reason_code: str = "",
+        dispatch_reason_detail: str = "",
+        batch_id: str = "",
     ) -> LineageEntry:
         all_offers = list(ranking_result.ranked_offers) + list(ranking_result.rejected_ood_offers)
         reasons = tuple(
@@ -149,8 +187,9 @@ class FeatureLineageLedger:
                     request_id, lane_code, utc_bucket, contract_version, contract_digest,
                     config_hash, status_code, top_carrier_id, top_calibrated_prob,
                     degraded_count, degradation_reasons_json, ood_rejected_count,
-                    feature_cache_keys_json, lineage_hash, recorded_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    feature_cache_keys_json, lineage_hash, recorded_utc,
+                    dispatch_decision, dispatch_reason_code, dispatch_reason_detail, batch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request.request_id,
@@ -168,6 +207,10 @@ class FeatureLineageLedger:
                     json.dumps(list(cache_keys), ensure_ascii=False),
                     lineage_hash,
                     recorded_utc,
+                    dispatch_decision,
+                    dispatch_reason_code,
+                    dispatch_reason_detail,
+                    batch_id,
                 ),
             )
             entry_id = int(cursor.lastrowid or 0)
@@ -190,6 +233,10 @@ class FeatureLineageLedger:
             feature_cache_keys=cache_keys,
             lineage_hash=lineage_hash,
             recorded_utc=recorded_utc,
+            dispatch_decision=dispatch_decision,
+            dispatch_reason_code=dispatch_reason_code,
+            dispatch_reason_detail=dispatch_reason_detail,
+            batch_id=batch_id,
         )
 
     def _row_to_entry(self, row: sqlite3.Row) -> LineageEntry:
@@ -214,6 +261,10 @@ class FeatureLineageLedger:
             feature_cache_keys=tuple(json.loads(row["feature_cache_keys_json"])),
             lineage_hash=str(row["lineage_hash"]),
             recorded_utc=str(row["recorded_utc"]),
+            dispatch_decision=str(row["dispatch_decision"] or ""),
+            dispatch_reason_code=str(row["dispatch_reason_code"] or ""),
+            dispatch_reason_detail=str(row["dispatch_reason_detail"] or ""),
+            batch_id=str(row["batch_id"] or ""),
         )
 
     def query_entries(self, query_filter: LineageQueryFilter | None = None) -> list[LineageEntry]:
@@ -231,6 +282,12 @@ class FeatureLineageLedger:
             params.append(active_filter.utc_bucket)
         if active_filter.only_degraded:
             clauses.append("degraded_count > 0")
+        if active_filter.batch_id:
+            clauses.append("batch_id = ?")
+            params.append(active_filter.batch_id)
+        if active_filter.dispatch_decision:
+            clauses.append("dispatch_decision = ?")
+            params.append(active_filter.dispatch_decision)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_val = max(1, min(1000, active_filter.limit))

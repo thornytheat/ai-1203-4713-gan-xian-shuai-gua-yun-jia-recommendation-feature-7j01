@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -8,14 +10,22 @@ from freight_lane_features.carrier_linear_ranker import (
     RankerConfig,
     RankingResult,
 )
+from freight_lane_features.contract_dispatch_guard import (
+    DISPATCH_ALLOWED,
+    DISPATCH_BLOCKED,
+    ContractDispatchGuard,
+    OfferDispatchMark,
+)
 from freight_lane_features.dual_schema_migrator import (
     CanonicalCarrierFeature,
     DualSchemaMigrator,
     TransformGraphConfig,
 )
 from freight_lane_features.feature_contract_reg import (
+    ContractActivationReceipt,
     ContractRegistrationReceipt,
     ContractSchema,
+    ContractWithdrawalReceipt,
     FeatureContractRegistry,
     SchemaEvolutionDiff,
 )
@@ -89,6 +99,7 @@ class FreightLanePipeline:
         )
         self.ranker = CarrierLinearRanker(ranker_cfg)
         self.lineage_ledger = FeatureLineageLedger(settings.lineage_db_path)
+        self.dispatch_guard = ContractDispatchGuard(self.registry)
 
         self._default_rate_cards: dict[str, TariffRateCard] = {}
         self._default_snapshots: list[dict[str, Any]] = []
@@ -120,6 +131,47 @@ class FreightLanePipeline:
         schema = ContractSchema.from_dict(raw_contract)
         return self.registry.register_contract(schema, activate=activate)
 
+    def activate_contract_version(
+        self,
+        version: str,
+        reason: str = "",
+    ) -> ContractActivationReceipt:
+        return self.registry.activate_registered_version(version, reason=reason)
+
+    def withdraw_contract_version(
+        self,
+        version: str,
+        reason: str,
+    ) -> ContractWithdrawalReceipt:
+        return self.registry.withdraw_contract(version, reason=reason)
+
+    def emergency_rollback_contract(
+        self,
+        target_version: str,
+        rollback_token: str,
+        reason: str,
+    ) -> ContractActivationReceipt:
+        return self.registry.emergency_rollback(
+            target_version=target_version,
+            rollback_token=rollback_token,
+            reason=reason,
+        )
+
+    def list_contract_events(
+        self,
+        version: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return [
+            event.to_dict()
+            for event in self.registry.list_contract_events(
+                version=version,
+                event_type=event_type,
+                limit=limit,
+            )
+        ]
+
     def diff_contracts(self, source_version: str, target_version: str) -> SchemaEvolutionDiff:
         return self.registry.diff_versions(source_version, target_version)
 
@@ -149,9 +201,22 @@ class FreightLanePipeline:
         rate_cards: Sequence[dict[str, Any]] | None = None,
         timeout_carrier_ids: Iterable[str] | None = None,
         record_lineage: bool = True,
+        batch_id: str | None = None,
     ) -> dict[str, Any]:
         batch_result = self.parser.parse_batch(raw_requests)
-        active_contract = self.registry.get_active_contract()
+        valid_requests = batch_result.valid_requests
+
+        # 批次开工即钉选唯一契约：同批报价只能共用一份仍适用的已登记契约
+        if batch_id is None:
+            identity = "|".join(req.request_id for req in valid_requests)
+            batch_id = "batch-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+        pin = self.dispatch_guard.pin_batch_contract(
+            requested_versions=[req.requested_contract_version for req in valid_requests],
+            batch_id=batch_id,
+        )
+        target_contract = self.registry.get_contract(pin.pinned_version)
+        target_ver = target_contract.version
+
         snapshots_source = (
             list(online_snapshots) if online_snapshots is not None else self._default_snapshots
         )
@@ -170,30 +235,26 @@ class FreightLanePipeline:
         )
         timeout_set = {str(cid).strip() for cid in (timeout_carrier_ids or ())}
 
-        snapshot_cache_by_version: dict[str, dict[tuple[str, str], CanonicalCarrierFeature]] = {}
+        migrated_index = self._index_migrated_snapshots(
+            snapshots_source,
+            target_version=target_ver,
+        )
         decisions: list[dict[str, Any]] = []
 
-        for request in batch_result.valid_requests:
-            target_ver = request.requested_contract_version
-            try:
-                target_contract = self.registry.get_contract(target_ver)
-            except KeyError:
-                target_contract = active_contract
-                target_ver = active_contract.version
-
-            if target_ver not in snapshot_cache_by_version:
-                snapshot_cache_by_version[target_ver] = self._index_migrated_snapshots(
-                    snapshots_source,
-                    target_version=target_ver,
+        for request in valid_requests:
+            # 批次钉选了唯一契约，兜底先验也必须标记为该契约版本，保持同批口径一致
+            pinned_request = request
+            if request.requested_contract_version != target_ver:
+                pinned_request = replace(
+                    request,
+                    requested_contract_version=target_ver,
                 )
-            migrated_index = snapshot_cache_by_version[target_ver]
-
             resolved_candidates: list[ResolvedCarrierFeature] = []
             for carrier_id in request.candidate_carrier_ids:
                 online_feat = migrated_index.get((request.lane_code, carrier_id))
                 is_timeout = carrier_id in timeout_set or "TIMEOUT" in carrier_id.upper()
                 resolved = self.fallback_engine.resolve_candidate(
-                    request=request,
+                    request=pinned_request,
                     carrier_id=carrier_id,
                     online_feature=online_feat,
                     history=history_source,
@@ -203,7 +264,7 @@ class FreightLanePipeline:
 
             rate_card = card_map.get(request.lane_code) or _fallback_rate_card(request)
             joined_vectors = self.feature_joiner.join_batch(
-                request=request,
+                request=pinned_request,
                 rate_card=rate_card,
                 resolved_candidates=resolved_candidates,
             )
@@ -212,7 +273,28 @@ class FreightLanePipeline:
                 lane_code=request.lane_code,
                 vectors=joined_vectors,
             )
+            decisions.append(
+                {
+                    "request": request,
+                    "ranking": ranking_result,
+                    "requested_contract_version": request.requested_contract_version,
+                }
+            )
 
+        # 批次算完再裁定：依据换版影响决定整批报价能否发给调度，不做整批重算
+        adjudication = self.dispatch_guard.adjudicate_batch(pin)
+        dispatch_mark = OfferDispatchMark(
+            dispatch_decision=adjudication.dispatch_decision,
+            reason_code=adjudication.reason_code,
+            reason_detail=adjudication.reason_detail,
+            contract_version=target_contract.version,
+            contract_digest=target_contract.digest,
+        )
+
+        serialized_decisions: list[dict[str, Any]] = []
+        for staged in decisions:
+            request = staged["request"]
+            ranking_result = staged["ranking"]
             lineage_entry: LineageEntry | None = None
             if record_lineage:
                 lineage_entry = self.lineage_ledger.record_decision(
@@ -220,13 +302,21 @@ class FreightLanePipeline:
                     contract_schema=target_contract,
                     config_hash=self.migrator.config_hash,
                     ranking_result=ranking_result,
+                    dispatch_decision=dispatch_mark.dispatch_decision,
+                    dispatch_reason_code=dispatch_mark.reason_code,
+                    dispatch_reason_detail=dispatch_mark.reason_detail,
+                    batch_id=pin.batch_id,
                 )
-
-            decisions.append(
+            serialized_decisions.append(
                 {
                     "request": request.to_dict(),
                     "contract_version": target_contract.version,
                     "contract_digest": target_contract.digest,
+                    "requested_contract_version": staged["requested_contract_version"],
+                    "contract_pin_overridden": (
+                        staged["requested_contract_version"] != target_contract.version
+                    ),
+                    "dispatch": dispatch_mark.to_dict(),
                     "ranking": ranking_result.to_dict(),
                     "lineage": lineage_entry.to_dict() if lineage_entry else None,
                 }
@@ -234,14 +324,19 @@ class FreightLanePipeline:
 
         return {
             "code_version": CODE_VERSION,
-            "active_contract_version": active_contract.version,
+            "batch_id": pin.batch_id,
+            "active_contract_version": self.registry.get_active_contract().version,
             "config_hash": self.migrator.config_hash,
             "migrator_stats": self.migrator.stats().to_dict(),
+            "contract_pin": pin.to_dict(),
+            "dispatch_adjudication": adjudication.to_dict(),
+            "dispatch_allowed": adjudication.dispatch_decision == DISPATCH_ALLOWED,
+            "dispatch_blocked": adjudication.dispatch_decision == DISPATCH_BLOCKED,
             "batch_summary": batch_result.summary.to_dict(),
             "valid_count": len(batch_result.valid_requests),
             "quarantined_count": len(batch_result.quarantined),
             "quarantined": [item.to_dict() for item in batch_result.quarantined],
-            "decisions": decisions,
+            "decisions": serialized_decisions,
         }
 
     def query_lineage(self, query_filter: LineageQueryFilter | None = None) -> dict[str, Any]:

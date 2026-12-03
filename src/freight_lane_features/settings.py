@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-CODE_VERSION = "2.1.0"
+CODE_VERSION = "2.2.0"
 
 
 def discover_project_root() -> Path:

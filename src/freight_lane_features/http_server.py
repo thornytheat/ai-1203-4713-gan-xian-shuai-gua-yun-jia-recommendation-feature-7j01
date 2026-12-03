@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from freight_lane_features.feature_contract_reg import (
+    ContractControlError,
+    IncompatibleContractError,
+)
 from freight_lane_features.feature_lineage_log import LineageQueryFilter
 from freight_lane_features.pipeline import FreightLanePipeline
 
@@ -15,9 +19,13 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "列出全部可用 API 路由"},
     {"method": "GET", "path": "/api/v1/contracts", "summary": "查询已注册双版本在线特征契约"},
     {"method": "GET", "path": "/api/v1/contracts/diff", "summary": "对比两个特征契约版本的演进与兼容性"},
+    {"method": "GET", "path": "/api/v1/contracts/events", "summary": "查询契约登记/激活/撤下/紧急回滚事件流水"},
     {"method": "POST", "path": "/api/v1/contracts/register", "summary": "注册或升级在线特征契约"},
+    {"method": "POST", "path": "/api/v1/contracts/activate", "summary": "按兼容性裁定激活已登记契约（不兼容新版本拒绝激活）"},
+    {"method": "POST", "path": "/api/v1/contracts/withdraw", "summary": "撤下契约口径（台账保留，阻止新批次沿用）"},
+    {"method": "POST", "path": "/api/v1/contracts/rollback", "summary": "紧急回滚激活（同一回滚令牌只生效一次）"},
     {"method": "POST", "path": "/api/v1/rank-carriers", "summary": "执行干线甩挂特征兼容迁移、兜底与报价精排"},
-    {"method": "GET", "path": "/api/v1/lineage", "summary": "按线路/契约版本/降级状态查询血缘台账"},
+    {"method": "GET", "path": "/api/v1/lineage", "summary": "按线路/契约版本/批次/发单裁定查询血缘台账"},
     {"method": "POST", "path": "/api/v1/lineage/export", "summary": "原子导出 JSON 血缘审计快照"},
 )
 
@@ -94,10 +102,23 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
                 diff = self.server.pipeline.diff_contracts(source_ver, target_ver)
                 self._send_json(HTTPStatus.OK, diff.to_dict())
                 return
+            if path == "/api/v1/contracts/events":
+                version = (query.get("version") or [None])[0]
+                event_type = (query.get("event_type") or [None])[0]
+                limit = int((query.get("limit") or ["100"])[0])
+                events = self.server.pipeline.list_contract_events(
+                    version=version,
+                    event_type=event_type,
+                    limit=limit,
+                )
+                self._send_json(HTTPStatus.OK, {"events": events})
+                return
             if path == "/api/v1/lineage":
                 lane_code = (query.get("lane_code") or [None])[0]
                 contract_ver = (query.get("contract_version") or [None])[0]
                 utc_bucket = (query.get("utc_bucket") or [None])[0]
+                batch_id = (query.get("batch_id") or [None])[0]
+                dispatch_decision = (query.get("dispatch_decision") or [None])[0]
                 only_degraded = ((query.get("only_degraded") or ["false"])[0]).lower() in {
                     "1",
                     "true",
@@ -111,6 +132,8 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
                     utc_bucket=utc_bucket,
                     only_degraded=only_degraded,
                     limit=limit,
+                    batch_id=batch_id,
+                    dispatch_decision=dispatch_decision,
                 )
                 self._send_json(HTTPStatus.OK, self.server.pipeline.query_lineage(query_filter))
                 return
@@ -118,6 +141,16 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"error": "NOT_FOUND", "path": path},
+            )
+        except IncompatibleContractError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "INCOMPATIBLE_CONTRACT", "detail": str(exc)},
+            )
+        except ContractControlError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "CONTRACT_CONTROL_CONFLICT", "detail": str(exc)},
             )
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "RESOURCE_NOT_FOUND", "detail": str(exc)})
@@ -138,6 +171,46 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(HTTPStatus.CREATED, receipt.to_dict())
                 return
+            if path == "/api/v1/contracts/activate":
+                version = str(body.get("version", "")).strip()
+                if not version:
+                    raise ValueError("body must include contract 'version'")
+                receipt = self.server.pipeline.activate_contract_version(
+                    version=version,
+                    reason=str(body.get("reason", "")),
+                )
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
+                return
+            if path == "/api/v1/contracts/withdraw":
+                version = str(body.get("version", "")).strip()
+                reason = str(body.get("reason", "")).strip()
+                if not version:
+                    raise ValueError("body must include contract 'version'")
+                if not reason:
+                    raise ValueError("body must include non-empty 'reason'")
+                receipt = self.server.pipeline.withdraw_contract_version(
+                    version=version,
+                    reason=reason,
+                )
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
+                return
+            if path == "/api/v1/contracts/rollback":
+                target_version = str(body.get("target_version", "")).strip()
+                rollback_token = str(body.get("rollback_token", "")).strip()
+                reason = str(body.get("reason", "")).strip()
+                if not target_version:
+                    raise ValueError("body must include 'target_version'")
+                if not rollback_token:
+                    raise ValueError("body must include 'rollback_token'")
+                if not reason:
+                    raise ValueError("body must include non-empty 'reason'")
+                receipt = self.server.pipeline.emergency_rollback_contract(
+                    target_version=target_version,
+                    rollback_token=rollback_token,
+                    reason=reason,
+                )
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
+                return
             if path == "/api/v1/rank-carriers":
                 raw_requests = body.get("requests")
                 if raw_requests is None and "request" in body:
@@ -151,6 +224,7 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
                     rate_cards=body.get("rate_cards"),
                     timeout_carrier_ids=body.get("timeout_carrier_ids"),
                     record_lineage=bool(body.get("record_lineage", True)),
+                    batch_id=body.get("batch_id"),
                 )
                 self._send_json(HTTPStatus.OK, result)
                 return
@@ -165,6 +239,16 @@ class FreightLaneRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.NOT_FOUND,
                 {"error": "NOT_FOUND", "path": path},
+            )
+        except IncompatibleContractError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "INCOMPATIBLE_CONTRACT", "detail": str(exc)},
+            )
+        except ContractControlError as exc:
+            self._send_json(
+                HTTPStatus.CONFLICT,
+                {"error": "CONTRACT_CONTROL_CONFLICT", "detail": str(exc)},
             )
         except KeyError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "RESOURCE_NOT_FOUND", "detail": str(exc)})

@@ -20,6 +20,35 @@ ALLOWED_TYPE_WIDENINGS: dict[tuple[str, str], str] = {
     ("int", "str"): "numeric_to_string_widening",
 }
 
+# 契约生命周期状态：已登记可用 / 已撤下（台账保留，不再受理新批次）
+CONTRACT_STATUS_REGISTERED = "active"
+CONTRACT_STATUS_WITHDRAWN = "withdrawn"
+
+# 契约事件流水类型
+EVENT_REGISTER = "REGISTER"
+EVENT_UPDATE = "UPDATE"
+EVENT_ACTIVATE = "ACTIVATE"
+EVENT_ACTIVATE_REJECTED = "ACTIVATE_REJECTED"
+EVENT_WITHDRAW = "WITHDRAW"
+EVENT_EMERGENCY_ROLLBACK = "EMERGENCY_ROLLBACK"
+EVENT_ROLLBACK_DEDUPED = "ROLLBACK_DEDUPED"
+
+
+class ContractControlError(ValueError):
+    """契约换版/回滚控制类错误的统一基类。"""
+
+
+class IncompatibleContractError(ContractControlError):
+    """不兼容的新版本不允许激活。"""
+
+
+class ContractNotFoundError(ContractControlError):
+    """目标契约未登记。"""
+
+
+class ContractWithdrawnError(ContractControlError):
+    """目标契约已撤下，不能再受理新批次或作为激活目标。"""
+
 
 @dataclass(frozen=True)
 class FieldSpec:
@@ -172,4 +201,74 @@ class ContractRegistrationReceipt:
             "status": self.status,
             "created": self.created,
             "active_version": self.active_version,
+        }
+
+
+@dataclass(frozen=True)
+class ContractActivationReceipt:
+    """换版激活回执：记录实际生效版本、兼容性裁定与理由。"""
+
+    requested_version: str
+    activated_version: str
+    activated_digest: str
+    previous_active_version: str
+    event_type: str
+    compatible: bool
+    reason: str
+    rollback_token: str = ""
+    applied: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "requested_version": self.requested_version,
+            "activated_version": self.activated_version,
+            "activated_digest": self.activated_digest,
+            "previous_active_version": self.previous_active_version,
+            "event_type": self.event_type,
+            "compatible": self.compatible,
+            "reason": self.reason,
+            "rollback_token": self.rollback_token,
+            "applied": self.applied,
+        }
+
+
+@dataclass(frozen=True)
+class ContractWithdrawalReceipt:
+    """契约撤下回执：撤下后台账保留，不影响已完成批次的血缘记录。"""
+
+    version: str
+    digest: str
+    status: str
+    reason: str
+    applied: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "digest": self.digest,
+            "status": self.status,
+            "reason": self.reason,
+            "applied": self.applied,
+        }
+
+
+@dataclass(frozen=True)
+class ContractEventRecord:
+    event_id: int
+    version: str
+    event_type: str
+    digest: str
+    reason: str
+    rollback_token: str
+    created_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "version": self.version,
+            "event_type": self.event_type,
+            "digest": self.digest,
+            "reason": self.reason,
+            "rollback_token": self.rollback_token,
+            "created_utc": self.created_utc,
         }

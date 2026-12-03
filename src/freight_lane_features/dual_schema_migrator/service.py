@@ -173,7 +173,7 @@ class DualSchemaMigrator:
         self,
         registry: FeatureContractRegistry,
         graph_config: TransformGraphConfig,
-        code_version: str = "2.1.0",
+        code_version: str = "2.2.0",
     ) -> None:
         self.registry = registry
         self.code_version = code_version

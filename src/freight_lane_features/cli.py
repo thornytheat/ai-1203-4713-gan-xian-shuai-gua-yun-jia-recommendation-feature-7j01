@@ -33,15 +33,47 @@ def build_parser() -> argparse.ArgumentParser:
     rank_cmd.add_argument("--rate-cards", default=None, help="可选线路运价卡 JSON 路径")
     rank_cmd.add_argument("--timeout-carriers", default="", help="模拟上游超时的车队 ID 逗号列表")
     rank_cmd.add_argument("--export-lineage", default=None, help="可选血缘审计原子 JSON 导出路径")
+    rank_cmd.add_argument("--batch-id", default=None, help="可选批次 ID（缺省按请求 ID 确定性生成）")
 
     diff_cmd = subparsers.add_parser("contract-diff", help="对比两个在线特征契约版本的演进差异")
     diff_cmd.add_argument("--source", default="v1", help="源契约版本")
     diff_cmd.add_argument("--target", default="v2", help="目标契约版本")
 
+    activate_cmd = subparsers.add_parser(
+        "contract-activate", help="按兼容性裁定激活已登记契约（不兼容新版本会被拒绝）"
+    )
+    activate_cmd.add_argument("--version", required=True, help="待激活的契约版本")
+    activate_cmd.add_argument("--reason", default="", help="激活理由（写入事件流水与回执）")
+
+    withdraw_cmd = subparsers.add_parser(
+        "contract-withdraw", help="撤下契约口径（血缘台账保留，阻止新批次沿用）"
+    )
+    withdraw_cmd.add_argument("--version", required=True, help="待撤下的契约版本")
+    withdraw_cmd.add_argument("--reason", required=True, help="撤下理由（写入事件流水与回执）")
+
+    rollback_cmd = subparsers.add_parser(
+        "contract-rollback", help="紧急回滚激活（同一回滚令牌重试只生效一次）"
+    )
+    rollback_cmd.add_argument("--target-version", required=True, help="回滚目标契约版本")
+    rollback_cmd.add_argument("--rollback-token", required=True, help="幂等回滚令牌")
+    rollback_cmd.add_argument("--reason", required=True, help="紧急回滚理由")
+
+    events_cmd = subparsers.add_parser("contract-events", help="查询契约登记/激活/撤下/回滚事件流水")
+    events_cmd.add_argument("--version", default=None, help="按契约版本过滤")
+    events_cmd.add_argument("--event-type", default=None, help="按事件类型过滤")
+    events_cmd.add_argument("--limit", type=int, default=50, help="最大返回条数")
+
     lineage_cmd = subparsers.add_parser("inspect-lineage", help="查询或导出 SQLite WAL 血缘审计台账")
     lineage_cmd.add_argument("--lane-code", default=None, help="按线路编码过滤")
     lineage_cmd.add_argument("--contract-version", default=None, help="按契约版本过滤")
     lineage_cmd.add_argument("--only-degraded", action="store_true", help="仅查看发生降级的记录")
+    lineage_cmd.add_argument("--batch-id", default=None, help="按批次 ID 过滤")
+    lineage_cmd.add_argument(
+        "--dispatch-decision",
+        default=None,
+        choices=["DISPATCH_ALLOWED", "DISPATCH_BLOCKED"],
+        help="按发单裁定过滤",
+    )
     lineage_cmd.add_argument("--limit", type=int, default=50, help="最大返回条数")
     lineage_cmd.add_argument("--export", default=None, help="原子导出 JSON 快照到指定路径")
 
@@ -106,6 +138,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             rate_cards=rate_cards,
             timeout_carrier_ids=timeout_ids,
             record_lineage=True,
+            batch_id=args.batch_id,
         )
         if args.export_lineage:
             receipt = pipeline.export_lineage(Path(args.export_lineage))
@@ -123,12 +156,42 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "contract-activate":
+        receipt = pipeline.activate_contract_version(args.version, reason=args.reason)
+        print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "contract-withdraw":
+        receipt = pipeline.withdraw_contract_version(args.version, reason=args.reason)
+        print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "contract-rollback":
+        receipt = pipeline.emergency_rollback_contract(
+            target_version=args.target_version,
+            rollback_token=args.rollback_token,
+            reason=args.reason,
+        )
+        print(json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "contract-events":
+        events = pipeline.list_contract_events(
+            version=args.version,
+            event_type=args.event_type,
+            limit=args.limit,
+        )
+        print(json.dumps({"events": events}, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "inspect-lineage":
         query_filter = LineageQueryFilter(
             lane_code=args.lane_code,
             contract_version=args.contract_version,
             only_degraded=args.only_degraded,
             limit=args.limit,
+            batch_id=args.batch_id,
+            dispatch_decision=args.dispatch_decision,
         )
         result = pipeline.query_lineage(query_filter)
         if args.export:

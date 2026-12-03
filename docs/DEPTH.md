@@ -16,6 +16,7 @@
 | M5 | `tariff_feature_join` | 线路甩挂运价卡与车队实时/序列特征拼接、动态 Padding 掩码池化与锁定静态统计量批不变性推理 | `src/freight_lane_features/tariff_feature_join/contracts.py`、`src/freight_lane_features/tariff_feature_join/service.py` | `tests/test_tariff_feature_join.py` |
 | M6 | `carrier_linear_ranker` | 线性加权运力报价精排、温度缩放 ECE 校准、Z 距离与能量 OOD 拒识、空候选/全负桶安全评估 | `src/freight_lane_features/carrier_linear_ranker/contracts.py`、`src/freight_lane_features/carrier_linear_ranker/service.py` | `tests/test_carrier_linear_ranker.py` |
 | M7 | `feature_lineage_log` | 绑定特征契约版本、配置哈希与降级原因的 SQLite WAL 血缘审计台账与 `os.replace` 原子 JSON 导出 | `src/freight_lane_features/feature_lineage_log/contracts.py`、`src/freight_lane_features/feature_lineage_log/service.py` | `tests/test_feature_lineage_log.py` |
+| M8 | `contract_dispatch_guard` | 批次级契约钉选、换版影响裁定、不兼容激活拒绝、撤下拦截与同令牌一次性紧急回滚 | `src/freight_lane_features/contract_dispatch_guard/contracts.py`、`src/freight_lane_features/contract_dispatch_guard/service.py`、`src/freight_lane_features/feature_contract_reg/service.py` | `tests/test_contract_control.py`、`tests/test_contract_dispatch_guard.py`、`tests/test_contract_control_http_cli.py` |
 
 ## 模块依赖 DAG
 
@@ -26,8 +27,9 @@
 - `tariff_feature_join` -> `lane_request_schema`, `staleness_fallback`
 - `carrier_linear_ranker` -> `tariff_feature_join`
 - `feature_lineage_log` -> `lane_request_schema`, `feature_contract_reg`, `carrier_linear_ranker`
+- `contract_dispatch_guard` -> `feature_contract_reg`
 
-跨模块交互仅通过各子包公开门面（`__init__.py` / `contracts.py` / `service.py`），无任何循环依赖或跨模块私有穿透。
+跨模块交互仅通过各子包公开门面（`__init__.py` / `contracts.py` / `service.py`），无任何循环依赖或跨模块私有穿透。`contract_dispatch_guard` 只读取注册表公开接口（契约查询、兼容性 diff、事件流水），不直接操作 SQLite。
 
 ## 深度陷阱登记表（TRAP）
 
@@ -41,3 +43,7 @@
 | TRAP-44 | 未校准 Logits 过度自信放行，合成 OOD 极端报价车队获高置信误判 | 温度缩放拟合与推理显著降低 ECE，叠加 Z 距离、单维 Z 值、能量与价带门限输出显式 `ood_rejected` | `src/freight_lane_features/carrier_linear_ranker/service.py` | `tests/test_carrier_linear_ranker.py::TestCarrierLinearRanker::test_trap44_temperature_scaling_reduces_ece_on_overconfident_logits`、`tests/test_carrier_linear_ranker.py::TestCarrierLinearRanker::test_trap44_synthetic_ood_candidate_is_explicitly_rejected` |
 | TRAP-53 | 动态 Padding 拼批时 pad 占位值或跨样本统计量污染短序列导致与 `batch=1` 输出不一致 | 逐层传递精确 `valid_masks` 屏蔽 pad 步，并锁定静态标准化均值/方差，保证 `batch=8` 与 `batch=1` 误差 `< 1e-6` | `src/freight_lane_features/tariff_feature_join/service.py` | `tests/test_tariff_feature_join.py::TestTariffFeatureJoin::test_trap53_batch8_mixed_length_padding_matches_batch1_within_1e6`、`tests/test_tariff_feature_join.py::TestTariffFeatureJoin::test_trap53_nonzero_pad_sentinel_never_leaks_into_pooled_features` |
 | TRAP-54 | 多阶段特征变换存在环依赖，或超参/代码版本变更后静默复用陈旧特征缓存 | 初始化与更新配置时执行 DFS 拓扑环检测，并以「代码版本 + 配置哈希 + 契约摘要 + 上游摘要」构造失效键 | `src/freight_lane_features/dual_schema_migrator/service.py` | `tests/test_dual_schema_migrator.py::TestDualSchemaMigrator::test_trap54_cycle_in_transform_graph_is_rejected`、`tests/test_dual_schema_migrator.py::TestDualSchemaMigrator::test_trap54_cache_invalidates_when_scale_param_changes` |
+| TRAP-61 | 并发派单批次算到一半遭遇契约换版：整批重算错过发车，沿用旧契约又可能用到刚撤下的计价口径 | 批次开工钉选唯一仍适用的已登记契约（同批共用一份摘要），批次结束按变更影响裁定放行/整批拦截，不做整批重算 | `src/freight_lane_features/contract_dispatch_guard/service.py`、`src/freight_lane_features/pipeline.py` | `tests/test_contract_dispatch_guard.py::TestContractDispatchGuard::test_batch_pins_single_contract_for_all_offers`、`tests/test_contract_dispatch_guard.py::TestContractDispatchGuard::test_mid_batch_incompatible_rollback_blocks_whole_batch_once` |
+| TRAP-62 | 不兼容的新契约（缺重命名映射、新增必填字段）被直接激活，线上计价口径被破坏 | 常规激活强制执行兼容性 diff，不兼容即拒绝（HTTP 409）并登记 `ACTIVATE_REJECTED`，激活位保持不变；只有带令牌与理由的紧急回滚可受控例外切换 | `src/freight_lane_features/feature_contract_reg/service.py` | `tests/test_contract_control.py::TestContractControl::test_incompatible_new_version_cannot_activate`、`tests/test_contract_control_http_cli.py::TestContractControlHTTP::test_incompatible_activation_rejected_with_conflict_and_journaled` |
+| TRAP-63 | 同一次紧急回滚因客户端超时重试被执行多次，造成激活位反复横跳；或并发同令牌请求竞争唯一约束 | 回滚令牌写入 `rollback_dedup` 主键表，重试/并发只追加 `ROLLBACK_DEDUPED` 不二次切换；`BEGIN IMMEDIATE` 写锁串行化 + 唯一约束兜底 | `src/freight_lane_features/feature_contract_reg/service.py` | `tests/test_contract_control.py::TestContractControl::test_emergency_rollback_retry_with_same_token_applies_once`、`tests/test_contract_control_http_cli.py::TestContractControlHTTP::test_rollback_endpoint_is_idempotent_and_rank_reports_blocked_batch` |
+| TRAP-64 | 撤下契约只改状态列未同步 `schema_json`，或配置重启引导把已撤下契约静默复活，导致拦截裁定失真 | 撤下同时刷新状态列与内嵌 schema；引导启动跳过已登记版本且不覆盖既有激活位；血缘对旧库做幂等列迁移保留原台账 | `src/freight_lane_features/feature_contract_reg/service.py`、`src/freight_lane_features/feature_lineage_log/service.py` | `tests/test_contract_control.py::TestContractControl::test_withdrawn_contract_cannot_be_re_registered`、`tests/test_contract_dispatch_guard.py::TestContractDispatchGuard::test_withdrawal_of_pinned_contract_blocks_dispatch` |

@@ -22,6 +22,10 @@ class LineageEntry:
     feature_cache_keys: tuple[str, ...]
     lineage_hash: str
     recorded_utc: str
+    dispatch_decision: str = ""
+    dispatch_reason_code: str = ""
+    dispatch_reason_detail: str = ""
+    batch_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +49,10 @@ class LineageEntry:
             "feature_cache_keys": list(self.feature_cache_keys),
             "lineage_hash": self.lineage_hash,
             "recorded_utc": self.recorded_utc,
+            "dispatch_decision": self.dispatch_decision,
+            "dispatch_reason_code": self.dispatch_reason_code,
+            "dispatch_reason_detail": self.dispatch_reason_detail,
+            "batch_id": self.batch_id,
         }
 
 
@@ -55,6 +63,8 @@ class LineageQueryFilter:
     utc_bucket: str | None = None
     only_degraded: bool = False
     limit: int = 100
+    batch_id: str | None = None
+    dispatch_decision: str | None = None
 
 
 @dataclass(frozen=True)
